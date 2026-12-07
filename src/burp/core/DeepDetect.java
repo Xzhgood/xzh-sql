@@ -1,0 +1,359 @@
+package burp.core;
+
+import burp.core.Scanner.ParamHandle;
+import burp.core.Scanner.PokeResult;
+import burp.detect.ErrDetector;
+import burp.util.MyCompare;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 深度检测（payload 全集与检测节奏来自 01-sqli.md）
+ *
+ * 每个参数按 基准探针 → 布尔 → 报错 → 时间 → 宽字节/转义 的顺序执行。
+ * 模板全集里的每一条都会发出去：不因为基准探针的结果跳过某一家族，
+ * 也不因为前面已经命中就不再发后面的。
+ *
+ *  - 基准：把原值整体换成固定探针串，只记录页面相似度，供人工参考
+ *  - 布尔：真假成对发送，真包≈原始 且 假包≉原始 → 命中；只有真包的单发探针只标"?"
+ *  - 报错：payload 带 md5(随机整数) 标记，响应里出现该 md5 → 命中
+ *  - 时间：sleep(0)/sleep(N) 成对，N 比 0 慢 N-0.5 秒以上，且复测一轮仍成立 → 命中
+ *  - 宽字节：鎈'"\( 与 '"\( 两包响应不同 → 可疑（置信度低，需人工确认）
+ *
+ * "变化"列只用短标记：✔ 命中、? 不确定（单发探针仅供参考 / 复测未复现，不计入命中）、✔ ==> ? 可疑待确认；
+ * 具体是哪一类写在"命中规则"列。
+ *
+ * 响应比较前会先抹掉页面回显的探针文本（neutralize），否则"把输入原样显示出来"的页面
+ * 会被当成每包都不同。
+ */
+public final class DeepDetect {
+
+    /** 时间盲注快速放弃线：睡眠包比对照包只慢不到这个值，说明该语法没执行，不再复测 */
+    private static final long FAST_FAIL_MS = 1500;
+
+    private DeepDetect() {
+    }
+
+    /** 深度检测入口：发现的类型写入 types */
+    public static void run(ParamHandle h, Set<String> types) {
+        if (h.isCancelled()) {
+            return;
+        }
+
+        // 1. 基准探针：原值整体换成固定探针串
+        String rand = DeepTemplates.randomString(20);
+        PokeResult probe = h.pokeReplaceAndLog(rand);
+        if (usable(probe)) {
+            double sim = similarity(h.origBody, neutralize(probe.body, rand, h.value()), h.htmlFlag);
+            h.markHit(probe, "", percent(sim));
+            noteError(h, probe, types);
+        }
+
+        // 2~5：全部发送
+        if (!h.isCancelled()) {
+            boolFamily(h, types);
+        }
+        if (!h.isCancelled()) {
+            errFamily(h, types);
+        }
+        if (!h.isCancelled()) {
+            timeFamily(h, types);
+        }
+        if (!h.isCancelled()) {
+            wideProbes(h, types);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 布尔盲注
+    // ------------------------------------------------------------------
+
+    private static void boolFamily(ParamHandle h, Set<String> types) {
+        double thr = h.threshold();
+
+        for (DeepTemplates.Probe p : DeepTemplates.BOOL_PAIRS) {
+            if (h.isCancelled()) {
+                return;
+            }
+            PokeResult t = send(h, p, DeepTemplates.TRUE);
+            PokeResult f = send(h, p, DeepTemplates.FALSE);
+            if (!usable(t) || !usable(f)) {
+                continue;
+            }
+            double simT = similarity(h.origBody, neutralize(t.body, t.token, ""), h.htmlFlag);
+            double simF = similarity(h.origBody, neutralize(f.body, f.token, ""), h.htmlFlag);
+            noteError(h, t, types);
+            noteError(h, f, types);
+            if (simT >= thr && simF < thr) {
+                types.add(p.type);
+                // 差分结论标 ✔ ==> ? + 类型：动态内容/缓存也可能造成差分，属于待人工确认的线索
+                h.markHit(t, "✔ ==> ? " + p.type, percent(simT), p.type + " 真包");
+                h.markHit(f, "✔ ==> ? " + p.type, percent(simF), p.type + " 假包");
+            }
+        }
+
+        // 单发探针：没有配对的假包。宽松取整的后端（如 parseInt("1/**/and(select+1)>0")=1）
+        // 也会"不破坏页面"，所以单独一包不能定性，只给人工参考
+        for (DeepTemplates.Probe p : DeepTemplates.BOOL_SINGLES) {
+            if (h.isCancelled()) {
+                return;
+            }
+            PokeResult t = send(h, p, p.variant);
+            if (!usable(t)) {
+                continue;
+            }
+            double sim = similarity(h.origBody, neutralize(t.body, t.token, ""), h.htmlFlag);
+            noteError(h, t, types);
+            if (sim >= thr) {
+                h.markHit(t, "?", percent(sim));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 报错回显
+    // ------------------------------------------------------------------
+
+    private static void errFamily(ParamHandle h, Set<String> types) {
+        for (DeepTemplates.Probe p : DeepTemplates.ERROR) {
+            if (h.isCancelled()) {
+                return;
+            }
+            PokeResult pr = send(h, p, p.variant);
+            if (!usable(pr)) {
+                continue;
+            }
+            String marker = DeepTemplates.md5Hex(pr.customInt);
+            if (!marker.isEmpty() && pr.body.toLowerCase(Locale.ROOT).contains(marker)) {
+                types.add(p.type);
+                h.markHit(pr, "✔ " + p.type, "", p.type);
+            } else {
+                // md5 没回显但响应命中了报错规则：同样提示出来（✔ error）
+                noteError(h, pr, types);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 时间盲注
+    // ------------------------------------------------------------------
+
+    private static void timeFamily(ParamHandle h, Set<String> types) {
+        long threshold = DeepTemplates.timeThresholdMs();
+        for (DeepTemplates.Probe p : DeepTemplates.TIME) {
+            if (h.isCancelled()) {
+                return;
+            }
+            // 最多三轮"对照包+睡眠包"，两轮通过才算命中：单轮网络抖动或目标负载波动不再造成漏报；
+            // 差值明显小于 1500ms（对照包都快）说明该语法根本没执行，立即放弃不浪费请求
+            int passes = 0;
+            PokeResult passSlow1 = null;
+            long passDiff1 = 0;
+            PokeResult passSlow2 = null;
+            long passDiff2 = 0;
+            PokeResult passFailSlow = null;
+            boolean fastFail = false;
+            for (int round = 0; round < 3 && passes < 2 && !fastFail; round++) {
+                PokeResult zero = send(h, p, DeepTemplates.SLEEP_ZERO);
+                if (!usable(zero)) {
+                    break;
+                }
+                noteError(h, zero, types);
+                PokeResult slow = send(h, p, DeepTemplates.SLEEP_N);
+                if (!usable(slow)) {
+                    break;
+                }
+                noteError(h, slow, types);
+                long diff = (long) slow.elapsedMs - zero.elapsedMs;
+                if (diff >= threshold) {
+                    passes++;
+                    if (passSlow1 == null) {
+                        passSlow1 = slow;
+                        passDiff1 = diff;
+                    } else {
+                        passSlow2 = slow;
+                        passDiff2 = diff;
+                    }
+                } else if (diff < FAST_FAIL_MS) {
+                    fastFail = true;
+                } else {
+                    passFailSlow = slow; // 差值接近阈值：可能是抖动，再测一轮
+                }
+            }
+            if (passes >= 2) {
+                types.add(p.type);
+                h.markHit(passSlow1, "✔ " + p.type, "", p.type + " +" + passDiff1 + "ms");
+                if (passSlow2 != null) {
+                    h.markHit(passSlow2, "✔ " + p.type, "", p.type + " 复测 +" + passDiff2 + "ms");
+                }
+            } else if (passSlow1 != null && passSlow2 == null) {
+                // 只有一轮通过、后面没复现：不算命中，标 ? 给人工看
+                h.markHit(passSlow1, "?", "", p.type + " 复测未复现");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 宽字节/转义探针
+    // ------------------------------------------------------------------
+
+    private static void wideProbes(ParamHandle h, Set<String> types) {
+        PokeResult gbk = h.pokeAndLog(DeepTemplates.WIDE_GBK_SUFFIX);
+        PokeResult plain = h.pokeAndLog(DeepTemplates.WIDE_PLAIN_SUFFIX);
+        if (!usable(gbk) || !usable(plain)) {
+            return;
+        }
+        noteError(h, gbk, types);
+        noteError(h, plain, types);
+        double sim = similarity(neutralize(gbk.body, gbk.token, ""), neutralize(plain.body, plain.token, ""), h.htmlFlag);
+        if (sim < h.threshold()) {
+            types.add("widebyte");
+            h.markHit(gbk, "✔ ==> ? widebyte", percent(sim), "widebyte");
+            h.markHit(plain, "✔ ==> ? widebyte", percent(sim), "widebyte 对照");
+        }
+    }
+
+    /**
+     * 深度模式：响应命中数据库报错规则也提示出来——该行标 ✔ error、状态加 error，不依赖 md5 回显。
+     * 匹配前先抹掉页面回显的探针文本，否则"把输入原样回显"的页面会被 payload 里的 select...from 字样误命中。
+     * 已经带 ✔ / ? / ✔ ==> ? 标记的行不覆盖。
+     */
+    private static void noteError(ParamHandle h, PokeResult pr, Set<String> types) {
+        if (pr == null || pr.row == null || pr.body == null || pr.token == null) {
+            return;
+        }
+        String change = pr.row.change;
+        if (change != null && !change.isEmpty()) {
+            return; // 已有标记的行不重复处理
+        }
+        if (ErrDetector.match(neutralize(pr.body, pr.token, "")) == null) {
+            return;
+        }
+        types.add("error");
+        h.markHit(pr, "✔ error", "");
+    }
+
+    // ------------------------------------------------------------------
+    // 发送与比较
+    // ------------------------------------------------------------------
+
+    /** 渲染并发送一条模板，记录一行；报错回显模板的标记整数随结果带回 */
+    private static PokeResult send(ParamHandle h, DeepTemplates.Probe p, int variant) {
+        DeepTemplates.Rendered r = DeepTemplates.render(p.template, h.value(), variant);
+        PokeResult pr = p.replacesValue()
+                ? h.pokeReplaceAndLog(r.text)
+                : h.pokeAndLog(r.appended);
+        if (pr != null) {
+            pr.customInt = r.customInt;
+        }
+        return pr;
+    }
+
+    private static boolean usable(PokeResult pr) {
+        return pr != null && pr.body != null;
+    }
+
+    private static double similarity(String a, String b, boolean html) {
+        return Scanner.minOf(MyCompare.averageLevenshtein(a, b, "", "", html));
+    }
+
+    private static String percent(double sim) {
+        return MyCompare.formatPercent(sim);
+    }
+
+    /**
+     * 抹掉响应里回显的探针文本，避免"页面把输入原样显示出来"被当成每包都不同。
+     * token 是服务器收到的追加/替换文本。追加类把 token 删掉；替换类把它换回原值——
+     * 这样回显原值的页面中和后与原始响应一致。
+     */
+    public static String neutralize(String body, String token, String replacement) {
+        if (body == null || token == null || token.isEmpty()) {
+            return body;
+        }
+        String out = body;
+        for (String text : echoTexts(token)) {
+            out = echoPattern(text).matcher(out).replaceAll(Matcher.quoteReplacement(replacement));
+        }
+        return out;
+    }
+
+    /** 探针在页面上的两种写法：原文；把 /**&#42;/ 当空白还原成空格 */
+    private static List<String> echoTexts(String token) {
+        List<String> out = new ArrayList<String>();
+        out.add(token);
+        String spaced = token.replace(DeepTemplates.SPACE, " ");
+        if (!spaced.equals(token)) {
+            out.add(spaced);
+        }
+        return out;
+    }
+
+    /**
+     * 把探针文本编译成一个正则：每个字符各自匹配它在响应里可能出现的任何一种形式，
+     * 所以各种编码形式可以任意组合，不用逐个枚举。可能的形式：
+     *  - 原文；空格写成 + 或 %20
+     *  - 百分号编码（十六进制字母大小写都认：ASP.NET 输出小写）
+     *  - 引号被 HTML 转义（&quot; &#039; &apos; &#x27;）或 JSON 转义（前面多一个反斜杠）
+     * 字母、数字保持原样且区分大小写——页面回显的是另一个大小写不同的值时不算探针。
+     */
+    private static Pattern echoPattern(String text) {
+        StringBuilder sb = new StringBuilder(text.length() * 12);
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            sb.append("(?:").append(cp < 0x80 ? asciiForms((char) cp) : utf8Forms(cp)).append(')');
+        }
+        return Pattern.compile(sb.toString());
+    }
+
+    /** 一个 ASCII 字符的回显形式 */
+    private static String asciiForms(char c) {
+        switch (c) {
+            case ' ': return "[ +]|%20";
+            case '/': return "/|%2[fF]";
+            case '*': return "\\*|%2[aA]";
+            case '+': return "\\+|%2[bB]";
+            case '=': return "=|%3[dD]";
+            case '%': return "%|%25";
+            case '&': return "&|&amp;|%26";
+            case '<': return "<|&lt;|%3[cC]";
+            case '>': return ">|&gt;|%3[eE]";
+            // JSON 里反斜杠自己也会被转义，所以引号和反斜杠后面可能跟着一个或两个反斜杠
+            case '\'': return "\\\\?'|&#0*39;|&apos;|&#[xX]27;|%27";
+            case '"': return "\\\\?\"|&quot;|%22";
+            case '\\': return "\\\\{1,2}|%5[cC]";
+            default:
+                boolean plain = Character.isLetterOrDigit(c) || c == '-' || c == '_' || c == '.';
+                return plain ? Pattern.quote(String.valueOf(c))
+                        : Pattern.quote(String.valueOf(c)) + "|" + pct(c);
+        }
+    }
+
+    /** 一个非 ASCII 字符的回显形式：原文，或 UTF-8 字节的百分号编码（如 %E9%8E%88） */
+    private static String utf8Forms(int cp) {
+        String ch = new String(Character.toChars(cp));
+        StringBuilder encoded = new StringBuilder();
+        for (byte b : ch.getBytes(StandardCharsets.UTF_8)) {
+            encoded.append(pct(b & 0xff));
+        }
+        return Pattern.quote(ch) + "|" + encoded;
+    }
+
+    /** 一个字节的百分号编码，十六进制字母大小写都认 */
+    private static String pct(int c) {
+        return "%" + hexDigitClass(c >>> 4) + hexDigitClass(c & 15);
+    }
+
+    private static String hexDigitClass(int h) {
+        char upper = Character.toUpperCase(Character.forDigit(h, 16));
+        return upper >= 'A' ? "[" + upper + Character.toLowerCase(upper) + "]" : String.valueOf(upper);
+    }
+}

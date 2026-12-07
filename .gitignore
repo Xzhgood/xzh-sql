@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# 构建产物
+out/
+out-test/
+*.log
+
+# 旧版构建产物
+xia-sql-4.0.jar
+
+# 开发期内部文档 / 备份（不随仓库公开）
+backup-*.tar.gz
+修改文档.md
+
+# IDE
+.idea/
+*.iml
+.vscode/
