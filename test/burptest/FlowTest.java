@@ -467,8 +467,9 @@ public class FlowTest {
                 env.rules("bool_num") == 2 && env.rules("err_mysql") >= 1 && env.rules("time_mysql") == 2);
         check("深度/可注入: 单发探针不再标 ?（对照式：只有真假差分出问题才在变化列提示）",
                 env.marksExact("?") == 0);
-        check("深度/可注入: 布尔真假对差分标 ✔ ==> ? + 类型（差分结论待人工确认）",
-                env.marks("✔ ==> ?") == 2);
+        check("深度/可注入: 布尔真假对差分标 ✔ ==> ? + 类型，单发探针用基准探针做对照也标 ✔ ==> ?（"
+                        + env.marks("✔ ==> ?") + " 处）",
+                env.marks("✔ ==> ?") == 3 && env.rules("对照基准差分") == 1 && env.rules("md5回显") == 1);
         boolean deepAllSim = !env.attackModel.rows().isEmpty();
         for (LogEntry e : env.attackModel.rows()) {
             deepAllSim &= e.similarity != null && !e.similarity.isEmpty();
@@ -1638,6 +1639,7 @@ public class FlowTest {
                 + "check the manual that corresponds to your MySQL server version for the right syntax to use</p></body></html>";
 
         private static final Pattern NUM_BOOL = Pattern.compile("^1/\\*\\*/and (\\d)=(\\d)$");
+        private static final Pattern CAST_MD5 = Pattern.compile("^1/\\*\\*/and/\\*\\*/cast\\(md5\\('(\\d+)'\\)as/\\*\\*/int\\)>0$");
         private static final Pattern EXTRACTVALUE = Pattern.compile(
                 "extractvalue\\(1,concat\\(md5\\((\\d+)\\),char\\(126\\)\\)\\)");
         private static final Pattern FLOOR = Pattern.compile(
@@ -1715,8 +1717,16 @@ public class FlowTest {
                     s.delayMs = Long.parseLong(tm.group(1)) * 1000L;
                     return s;
                 }
-                if (v.startsWith("1/**/and(select 1)>0") || v.startsWith("1/**/and/**/cast(md5('")) {
+                if (v.startsWith("1/**/and(select 1)>0")) {
                     s.body = NORMAL; // 合法的"真"表达式
+                    return s;
+                }
+                if (v.startsWith("1/**/and/**/cast(md5('")) {
+                    // cast(md5) 型在 xray 里是报错向量：cast 十六进制串必报错，报错文本带回 md5 标记
+                    Matcher cm = CAST_MD5.matcher(v);
+                    s.body = "mysql".equals(db) && errEcho && cm.matches()
+                            ? "Truncated incorrect INTEGER value: '" + DeepTemplates.md5Hex(cm.group(1)) + "'"
+                            : SYNTAX_ERROR;
                     return s;
                 }
                 s.body = SYNTAX_ERROR; // 随机串、引号类 payload 等

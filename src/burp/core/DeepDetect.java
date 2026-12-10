@@ -47,7 +47,8 @@ public final class DeepDetect {
             return;
         }
 
-        // 1. 基准探针：原值整体换成固定探针串
+        // 1. 基准探针：原值整体换成固定探针串（sqli.md 的"随机串探针做 diff 基准"）。
+        // 它既是参考，也是布尔单发探针的对照组
         String rand = DeepTemplates.randomString(20);
         PokeResult probe = h.pokeReplaceAndLog(rand);
         if (usable(probe)) {
@@ -58,7 +59,7 @@ public final class DeepDetect {
 
         // 2~5：全部发送
         if (!h.isCancelled()) {
-            boolFamily(h, types);
+            boolFamily(h, types, probe);
         }
         if (!h.isCancelled()) {
             errFamily(h, types);
@@ -75,8 +76,18 @@ public final class DeepDetect {
     // 布尔盲注
     // ------------------------------------------------------------------
 
-    private static void boolFamily(ParamHandle h, Set<String> types) {
+    private static void boolFamily(ParamHandle h, Set<String> types, PokeResult baseline) {
         double thr = h.threshold();
+
+        // 基准探针（sqli.md 的随机串，整体替换原值）与原始响应的相似度：单发探针的对照基准。
+        // 它本身不发任何 SQL：页面把它当坏值处理（报错/查不到），"基准 ≢ 原始"说明参数值真的参与了语句/查询；
+        // 若基准 ≈ 原始（页面不依赖参数），单发探针没有对照组，不做差分结论
+        boolean baselineUsable = usable(baseline);
+        double origVsBaseline = 1.0;
+        if (baselineUsable) {
+            origVsBaseline = similarity(h.origBody,
+                    neutralize(baseline.body, baseline.token, h.value()), h.htmlFlag);
+        }
 
         for (DeepTemplates.Probe p : DeepTemplates.BOOL_PAIRS) {
             if (h.isCancelled()) {
@@ -99,9 +110,11 @@ public final class DeepDetect {
             }
         }
 
-        // 单发探针：没有配对的假包，单独一包无法定性（宽松取整的后端"不破坏页面"，正常页面也不破坏——
-        // 两种情况无法区分）。对照式判定：只有真假差分出问题才在变化列提示，单发探针不再标 ?；
-        // 命中报错规则时仍然提示（noteError 的 ✔ error 是明确发现，不属于差分）
+        // 单发探针（只有 sqli.md 原集里的真包，没有配对的假包）：对照不用另外造 payload，
+        // 用已有的基准探针做 diff 基准——真包 ≈ 原始 且 基准探针 ≢ 原始，说明 and 尾巴执行了且为真；
+        // 基准 ≈ 原始（页面不依赖参数）时对照组失效，不提示。
+        // 差分结论只标在行上（✔ ==> ? 类型，待人工确认），不计入左表状态类型；
+        // cast(md5) 型响应里带回 md5 标记即确证（xray 的报错向量），命中报错规则时照常提示 ✔ error
         for (DeepTemplates.Probe p : DeepTemplates.BOOL_SINGLES) {
             if (h.isCancelled()) {
                 return;
@@ -110,7 +123,20 @@ public final class DeepDetect {
             if (!usable(t)) {
                 continue;
             }
+            String marker = DeepTemplates.md5Hex(t.customInt);
+            if (!marker.isEmpty() && t.body.toLowerCase(Locale.ROOT).contains(marker)) {
+                types.add("error");
+                h.markHit(t, "✔ error", "", "error md5回显");
+                continue;
+            }
             noteError(h, t, types);
+            if (baselineUsable && origVsBaseline < thr
+                    && (t.row == null || t.row.change == null || t.row.change.isEmpty())) {
+                double simOrig = similarity(h.origBody, neutralize(t.body, t.token, ""), h.htmlFlag);
+                if (simOrig >= thr) {
+                    h.markHit(t, "✔ ==> ? " + p.type, percent(simOrig), "对照基准差分");
+                }
+            }
         }
     }
 
