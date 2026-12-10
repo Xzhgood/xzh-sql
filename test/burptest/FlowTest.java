@@ -95,6 +95,8 @@ public class FlowTest {
         paramBlacklist();
         rateLimit();
         stopAllTest();
+        clearListRescan();
+        inTableForwardDeep();
         manualParamSelection();
         rightClickOverride();
         entryPoint();
@@ -609,6 +611,104 @@ public class FlowTest {
         env.configure = st -> st.stopAll = true;
         env.run(PluginState.MODE_LIGHT);
         check("立刻停止: 停止状态下不发包、不留记录", env.sentRaw.isEmpty() && env.sourceModel.get(0) == null);
+    }
+
+    /**
+     * 清空列表后同一请求必须能重新进来（回归：清空列表要把去重集合清掉）；
+     * 「立刻停止」卡住时清空列表，停止开关一并复位，新流量恢复进入（回归：停止状态下清空后包进不来）。
+     */
+    private static void clearListRescan() throws Exception {
+        FakeMontoya.FakeApi api = new FakeMontoya.FakeApi();
+        Env env = new Env(api, "GET /clearme?id=9 HTTP/1.1\r\nHost: t\r\n\r\n");
+        BurpExtender ext = new BurpExtender();
+        ext.initialize(api.montoya);
+        Component tab = api.tab.component;
+        final HttpHandler handler = api.handlers.get(0);
+        final SourceTableModel source = sourceModel(tab);
+
+        clickOnEdt(button(tab, "监控Proxy"));
+        handler.handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env.origRequest, env.origResp, env.service, ToolType.PROXY));
+        boolean done = waitFor(() -> source.get(0) != null && !source.get(0).state.endsWith("run……"), 8000);
+        check("清空列表/重扫: 清空前扫描完成（" + (source.get(0) == null ? "无记录" : source.get(0).state) + "）",
+                done && env.values("id").size() == 4);
+
+        clickOnEdt(button(tab, "清空列表"));
+        check("清空列表/重扫: 清空后左表为空", source.getRowCount() == 0);
+        int sentBefore = env.sentRaw.size();
+
+        // 同一条请求再来一遍：去重集合已随清空列表清掉，必须重新扫描
+        handler.handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env.origRequest, env.origResp, env.service, ToolType.PROXY));
+        boolean done2 = waitFor(() -> source.get(0) != null && !source.get(0).state.endsWith("run……"), 8000);
+        check("清空列表/重扫: 清空后同一请求重新扫描（" + (source.get(0) == null ? "无记录" : source.get(0).state) + "）",
+                done2 && env.values("id").size() == 8 && env.sentRaw.size() == sentBefore + 4);
+
+        // 「立刻停止」状态下清空列表：停止开关复位，新流量恢复进入
+        Env env2 = new Env(api, "GET /clearme2?id=10 HTTP/1.1\r\nHost: t\r\n\r\n");
+        clickOnEdt(button(tab, "立刻停止"));
+        handler.handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env2.origRequest, env2.origResp, env2.service, ToolType.PROXY));
+        Thread.sleep(400);
+        check("清空列表/重扫: 停止状态下新流量被跳过（左表仍是 " + source.getRowCount() + " 行）",
+                source.getRowCount() == 1 && env2.sentRaw.isEmpty());
+        clickOnEdt(button(tab, "清空列表"));
+        check("清空列表/重扫: 清空时停止开关复位（按钮文字恢复，实际「" + button(tab, "立刻停止").getText() + "」）",
+                "立刻停止".equals(button(tab, "立刻停止").getText()) && source.getRowCount() == 0);
+        handler.handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env2.origRequest, env2.origResp, env2.service, ToolType.PROXY));
+        boolean done3 = waitFor(() -> source.get(0) != null && !source.get(0).state.endsWith("run……"), 8000);
+        check("清空列表/重扫: 停止状态下清空列表后流量恢复进入（"
+                        + (source.get(0) == null ? "无记录" : source.get(0).source + " " + source.get(0).state) + "）",
+                done3 && env2.values("id").size() == 4);
+        check("清空列表/重扫: 无扫描异常", env.noError() && env2.noError());
+        api.unloadHandlers.get(0).extensionUnloaded();
+    }
+
+    /** 插件左表右键：转发深度检测 / 选择参数深度检测 / 发送到 sqlmap（回归：插件表格里没有转发入口） */
+    private static void inTableForwardDeep() throws Exception {
+        FakeMontoya.FakeApi api = new FakeMontoya.FakeApi();
+        Env env = new Env(api, "GET /rowmenu?id=5 HTTP/1.1\r\nHost: t\r\n\r\n");
+        BurpExtender ext = new BurpExtender();
+        ext.initialize(api.montoya);
+        Component tab = api.tab.component;
+        clickOnEdt(button(tab, "监控Proxy"));
+        api.handlers.get(0).handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env.origRequest, env.origResp, env.service, ToolType.PROXY));
+        final SourceTableModel source = sourceModel(tab);
+        boolean done = waitFor(() -> source.get(0) != null && !source.get(0).state.endsWith("run……"), 8000);
+        check("表内右键: 左表已有轻度记录（" + (source.get(0) == null ? "无记录" : source.get(0).state) + "）",
+                done && env.values("id").size() == 4);
+
+        javax.swing.JPopupMenu popup = ext.sourceRowPopup(source.get(0));
+        int count = popup.getComponentCount();
+        String[] texts = new String[count];
+        for (int i = 0; i < count; i++) {
+            java.awt.Component c = popup.getComponent(i);
+            texts[i] = c instanceof JMenuItem ? ((JMenuItem) c).getText() : "-";
+        }
+        boolean menuOk = count == 6 && "发送到深度检测".equals(texts[0])
+                && "选择参数发送到深度检测...".equals(texts[1]) && "发送到 sqlmap".equals(texts[2])
+                && "-".equals(texts[3]) && "end this data(停止该请求)".equals(texts[4])
+                && "删除该记录".equals(texts[5]);
+        check("表内右键: 菜单是 深度检测 / 选择参数深度检测 / 发送到 sqlmap / 分隔线 / 停止该请求 / 删除该记录（实际 "
+                + String.join(" | ", texts) + "）", menuOk);
+
+        // 点「发送到深度检测」：右键来源强制重扫，深度模板发出（不受去重限制）
+        int extractBefore = env.countContaining("extractvalue");
+        if (menuOk) {
+            ((JMenuItem) popup.getComponent(0)).doClick();
+            boolean deepDone = waitFor(() -> source.get(1) != null && !source.get(1).state.endsWith("run……"), 20000);
+            check("表内右键: 点「发送到深度检测」后按深度重扫（"
+                            + (source.get(1) == null ? "无记录" : source.get(1).source + " " + source.get(1).state) + "）",
+                    deepDone && "右键".equals(source.get(1).source)
+                            && source.get(1).state.startsWith("深度 end!")
+                            && env.countContaining("extractvalue") == extractBefore + 2
+                            && env.noError());
+        } else {
+            check("表内右键: （菜单结构不对，跳过点击测试）", false);
+        }
+        api.unloadHandlers.get(0).extensionUnloaded();
     }
 
     // ---------------- 发包限速 ----------------

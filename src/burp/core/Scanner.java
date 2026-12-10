@@ -45,6 +45,7 @@ public class Scanner {
     private final SourceTableModel sourceModel;
     private final AttackTableModel attackModel;
     private long lastFailLog = 0;
+    private long lastStopLog = 0;
 
     public Scanner(MontoyaApi api, PluginState state, SourceTableModel sourceModel, AttackTableModel attackModel) {
         this.api = api;
@@ -78,7 +79,14 @@ public class Scanner {
             return; // 没有响应就没有对比基准
         }
         if (state.stopAll) {
-            return; // 全局停止中：不登记去重，恢复后重发即可重扫
+            // 全局停止中：不登记去重，恢复后重发即可重扫。
+            // 这里留节流提示：停止状态下流量不再进插件，没有这条日志排查时无从下手
+            long now = System.currentTimeMillis();
+            if (now - lastStopLog > 5000) {
+                lastStopLog = now;
+                log("[xzh SQL] 扫描处于「立刻停止」状态，新流量被跳过；点侧栏「恢复扫描」继续");
+            }
+            return;
         }
         boolean rightClick = RIGHT_CLICK.equals(source);
 

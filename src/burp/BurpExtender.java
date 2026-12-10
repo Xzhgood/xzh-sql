@@ -335,9 +335,21 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         rbDeep.addItemListener(modeListener);
 
         btnClear.addActionListener(e -> {
-            sourceModel.clear();
-            attackModel.clear();
-            state.clearAll();
+            try {
+                sourceModel.clear();
+                attackModel.clear();
+            } finally {
+                // 清空 = 全部从头来：「立刻停止」卡住的开关也一并复位。否则停止状态下清空列表后，
+                // 新流量会在扫描入口被静默丢弃，看起来就像"清空后包进不来了"
+                state.clearAll();
+                if (state.stopAll) {
+                    state.stopAll = false;
+                    btnStop.setText("立刻停止");
+                    log("[xzh SQL] 列表已清空，扫描已从停止状态恢复");
+                } else {
+                    log("[xzh SQL] 列表已清空");
+                }
+            }
         });
 
         // 删掉"扫描完但什么都没命中"的历史行（状态是 xx end! 且不带类型的），有命中的留下
@@ -755,29 +767,109 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
     /** 手动选择参数 → 深度检测 */
     private JMenuItem pickItem(final List<HttpRequestResponse> messages) {
         JMenuItem item = new JMenuItem("选择参数发送到深度检测...");
-        item.addActionListener(e -> {
+        item.addActionListener(e -> pickAndSubmitDeep(messages));
+        return item;
+    }
+
+    /** 弹参数勾选对话框，把勾选的参数提交到深度检测（Burp 右键菜单与左表右键共用） */
+    private void pickAndSubmitDeep(final List<HttpRequestResponse> messages) {
+        if (!state.pluginOn) {
+            log("插件xzh SQL关闭状态！");
+            return;
+        }
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        List<HttpRequestResponse> usable = withResponse(messages);
+        if (usable.isEmpty()) {
+            return;
+        }
+        List<ParamDialog.Pick> picks = ParamDialog.choose(splitPane, api.userInterface(), usable);
+        if (picks == null) {
+            return; // 取消
+        }
+        int params = 0;
+        for (ParamDialog.Pick pk : picks) {
+            submit(pk.message, Scanner.RIGHT_CLICK, PluginState.MODE_DEEP, pk.keys);
+            params += pk.keys.size();
+        }
+        log(params == 0
+                ? "[xzh SQL] 没有勾选任何参数"
+                : "[xzh SQL] 选择参数发送到深度检测：" + picks.size() + " 条请求，共 " + params + " 个参数");
+    }
+
+    /**
+     * 左表（原始流量）某行的右键菜单：转发深度检测 / 选择参数深度检测 / 发送到 sqlmap，
+     * 以及原有的 停止该请求 / 删除该记录。
+     * 在插件自己的表格里也能把扫过的请求重新发去深度检测或 sqlmap，不用回到 Proxy 历史里找。
+     */
+    public JPopupMenu sourceRowPopup(final LogEntry entry) {
+        JPopupMenu popup = new JPopupMenu();
+        final String md5 = entry.dataMd5;
+
+        JMenuItem deepItem = new JMenuItem("发送到深度检测");
+        deepItem.addActionListener(e -> {
             if (!state.pluginOn) {
                 log("插件xzh SQL关闭状态！");
                 return;
             }
-            List<HttpRequestResponse> usable = withResponse(messages);
-            if (usable.isEmpty()) {
+            boolean hasResp = false;
+            try {
+                hasResp = entry.requestResponse != null && entry.requestResponse.hasResponse();
+            } catch (Exception ignore) {
+                hasResp = false;
+            }
+            if (!hasResp) {
+                log("[xzh SQL] 该记录没有响应包，无法对比，已跳过");
                 return;
             }
-            List<ParamDialog.Pick> picks = ParamDialog.choose(splitPane, api.userInterface(), usable);
-            if (picks == null) {
-                return; // 取消
-            }
-            int params = 0;
-            for (ParamDialog.Pick pk : picks) {
-                submit(pk.message, Scanner.RIGHT_CLICK, PluginState.MODE_DEEP, pk.keys);
-                params += pk.keys.size();
-            }
-            log(params == 0
-                    ? "[xzh SQL] 没有勾选任何参数"
-                    : "[xzh SQL] 选择参数发送到深度检测：" + picks.size() + " 条请求，共 " + params + " 个参数");
+            submit(entry.requestResponse, Scanner.RIGHT_CLICK, PluginState.MODE_DEEP, null);
+            log("[xzh SQL] 已把该记录发送到深度检测");
         });
-        return item;
+        popup.add(deepItem);
+
+        JMenuItem pickDeepItem = new JMenuItem("选择参数发送到深度检测...");
+        pickDeepItem.addActionListener(e -> pickAndSubmitDeep(Collections.singletonList(entry.requestResponse)));
+        popup.add(pickDeepItem);
+
+        JMenuItem sqlmapItem = new JMenuItem("发送到 sqlmap");
+        sqlmapItem.addActionListener(e -> {
+            try {
+                if (entry.requestResponse == null || entry.requestResponse.request() == null) {
+                    return;
+                }
+                sendToSqlmap(
+                        Collections.singletonList(entry.requestResponse.request().toByteArray().getBytes()),
+                        Collections.singletonList(hostOf(entry.requestResponse.request())));
+            } catch (Exception ex) {
+                log("[xzh SQL] 读取请求失败，已跳过: " + ex);
+            }
+        });
+        popup.add(sqlmapItem);
+
+        popup.addSeparator();
+
+        JMenuItem endItem = new JMenuItem("end this data(停止该请求)");
+        endItem.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                state.cancel(md5);
+                sourceModel.setStateByMd5(md5, "手动停止");
+            }
+        });
+        popup.add(endItem);
+
+        JMenuItem delItem = new JMenuItem("删除该记录");
+        delItem.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sourceModel.removeByMd5(md5);
+            }
+        });
+        popup.add(delItem);
+
+        theme(api.userInterface(), popup, deepItem, pickDeepItem, sqlmapItem, endItem, delItem);
+        return popup;
     }
 
     /** 只留有响应包的请求（没有响应就没有对比基准） */
@@ -886,26 +978,7 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
                     if (entry == null) {
                         return;
                     }
-                    JPopupMenu popup = new JPopupMenu();
-                    JMenuItem endItem = new JMenuItem("end this data(停止该请求)");
-                    final String md5 = entry.dataMd5;
-                    endItem.addActionListener(new ActionListener() {
-                        @Override
-                        public void actionPerformed(ActionEvent e) {
-                            state.cancel(md5);
-                            sourceModel.setStateByMd5(md5, "手动停止");
-                        }
-                    });
-                    JMenuItem delItem = new JMenuItem("删除该记录");
-                    delItem.addActionListener(new ActionListener() {
-                        @Override
-                        public void actionPerformed(ActionEvent e) {
-                            sourceModel.removeByMd5(md5);
-                        }
-                    });
-                    popup.add(endItem);
-                    popup.add(delItem);
-                    theme(api.userInterface(), popup, endItem, delItem);
+                    JPopupMenu popup = sourceRowPopup(entry);
                     popup.show(e.getComponent(), e.getX(), e.getY());
                 }
             });
