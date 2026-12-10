@@ -19,6 +19,7 @@ public final class PluginConfig {
     private static final String K_SQLMAP = "xzhSql.sqlmapCommand";
     private static final String K_RATE_ON = "xzhSql.rateLimitOn";
     private static final String K_RATE_MS = "xzhSql.rateDelayMs";
+    private static final String K_STOP_ON_HIT = "xzhSql.stopOnHit";
 
     /** 间隔的合法范围（毫秒）：0.05 ~ 60 秒，超出按无效丢弃 */
     private static final long RATE_MS_MIN = 50;
@@ -76,6 +77,13 @@ public final class PluginConfig {
             }
         } catch (Exception ignore) {
         }
+        try {
+            Boolean stopOnHit = p.getBoolean(K_STOP_ON_HIT);
+            if (stopOnHit != null) {
+                s.stopOnHit = stopOnHit;
+            }
+        } catch (Exception ignore) {
+        }
     }
 
     public static void save(PluginState s, Preferences p) {
@@ -87,6 +95,7 @@ public final class PluginConfig {
         p.setString(K_SQLMAP, s.sqlmapCommand == null ? "" : s.sqlmapCommand.trim());
         p.setBoolean(K_RATE_ON, s.rateLimitOn);
         p.setInteger(K_RATE_MS, (int) Math.max(RATE_MS_MIN, Math.min(RATE_MS_MAX, s.rateDelayMs)));
+        p.setBoolean(K_STOP_ON_HIT, s.stopOnHit);
     }
 
     private static String nvl(String v) {

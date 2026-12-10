@@ -10,6 +10,10 @@ import java.util.regex.Pattern;
  * 对任意响应体做报错关键词匹配，命中即认为存在报错型注入，
  * 返回命中的规则文本，用于在界面上标注 Err(规则)。
  * 规则预编译且大小写不敏感；匹配前先去掉换行防止规则跨行失配。
+ *
+ * 规则来源：前 91 条与 DetSql（https://github.com/whgoopen/DetSql）的
+ * ERROR_DETECTION_RULES 规则集一致（已全量覆盖），后 5 条为 DB2 除零 /
+ * SQLite 驱动 / MSSQL、PG 除零的补充指纹。
  */
 public final class ErrDetector {
 

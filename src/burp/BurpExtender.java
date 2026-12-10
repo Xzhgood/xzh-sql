@@ -138,6 +138,29 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         handlerRegistration = api.http().registerHttpHandler(this);
         menuRegistration = api.userInterface().registerContextMenuItemsProvider(this);
         buildUi();
+        // 深度扫到即停：停下后询问用户是否继续完整流程。
+        // 只对右键触发的深度检测弹窗（被动流量不打断，直接停并在 Output 提示）
+        state.hitStopHandler = (hitType, source) -> {
+            if (!Scanner.RIGHT_CLICK.equals(source)) {
+                return false;
+            }
+            final boolean[] continueFull = {false};
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    int r = javax.swing.JOptionPane.showConfirmDialog(splitPane,
+                            "深度检测已扫到 " + hitType + "。\n"
+                                    + "要继续发完剩余模板（完整流程）吗？\n"
+                                    + "选「否」就此停下，可随时右键该记录选「发送到深度检测(完整流程)」。",
+                            "xzh SQL 扫到即停",
+                            javax.swing.JOptionPane.YES_NO_OPTION,
+                            javax.swing.JOptionPane.QUESTION_MESSAGE);
+                    continueFull[0] = r == javax.swing.JOptionPane.YES_OPTION;
+                });
+            } catch (Exception e) {
+                return false; // 无头环境 / 用户关闭窗口：按停下处理
+            }
+            return continueFull[0];
+        };
         api.extension().registerUnloadingHandler(this);
     }
 
@@ -216,6 +239,8 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         modeGroup.add(rbLight);
         modeGroup.add(rbMedium);
         modeGroup.add(rbDeep);
+        // 深度扫到即停：命中（布尔差分/报错回显 md5/时间盲注确证）后不再发剩余模板，停下后问用户是否继续完整流程
+        JCheckBox chkStopOnHit = new JCheckBox("深度扫到即停", state.stopOnHit);
 
         JLabel whiteTip = new JLabel("如果需要多个域名加白请用,隔开");
         JTextField textFieldWhite = new JTextField(state.whiteDomains);
@@ -333,6 +358,11 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         rbLight.addItemListener(modeListener);
         rbMedium.addItemListener(modeListener);
         rbDeep.addItemListener(modeListener);
+
+        chkStopOnHit.addItemListener(e -> {
+            state.stopOnHit = chkStopOnHit.isSelected();
+            persist(null);
+        });
 
         btnClear.addActionListener(e -> {
             try {
@@ -498,6 +528,7 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         jps.add(rbLight);
         jps.add(rbMedium);
         jps.add(rbDeep);
+        jps.add(chkStopOnHit);
         jps.add(btnClear);
         jps.add(btnRemoveClean);
         jps.add(btnStop);
@@ -561,7 +592,7 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         splitPane.setDividerLocation(1000);
 
         theme(ui, splitPane, logTable, scrollPane, pane, jp, jps, version, chkbox1, chkbox2, chkbox3,
-                modeLabel, rbLight, rbMedium, rbDeep, btnClear, btnRemoveClean, btnStop, whiteTip, textFieldWhite,
+                modeLabel, rbLight, rbMedium, rbDeep, chkStopOnHit, btnClear, btnRemoveClean, btnStop, whiteTip, textFieldWhite,
                 btnWhite, blackLabel, textFieldBlack, chkRate, textFieldRate,
                 sqlmapLabel, sqlmapField, browseSqlmap, btnSave, table,
                 payloadTipLabel, payloadBox, payloadFormat, payloadRow, payloadArea, btnCopyPayload,
@@ -691,6 +722,11 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
 
     private void submit(final HttpRequestResponse messageInfo, final String source, final int mode,
                         final Set<String> onlyParams) {
+        submit(messageInfo, source, mode, onlyParams, false);
+    }
+
+    private void submit(final HttpRequestResponse messageInfo, final String source, final int mode,
+                        final Set<String> onlyParams, final boolean deepFullFlow) {
         try {
             // 菜单事件里的消息对象不留到回调之外用：拷贝一份再交给扫描线程
             HttpRequestResponse taken;
@@ -700,7 +736,7 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
                 taken = messageInfo;
             }
             final HttpRequestResponse copy = taken;
-            scanPool.execute(() -> scanner.scan(copy, source, mode, onlyParams));
+            scanPool.execute(() -> scanner.scan(copy, source, mode, onlyParams, deepFullFlow));
         } catch (Exception e) {
             log("[xzh SQL] 提交扫描失败: " + e);
         }
@@ -828,6 +864,28 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         });
         popup.add(deepItem);
 
+        // 完整流程：忽略「扫到即停」，命中也把剩余模板全部发完
+        JMenuItem deepFullItem = new JMenuItem("发送到深度检测(完整流程)");
+        deepFullItem.addActionListener(e -> {
+            if (!state.pluginOn) {
+                log("插件xzh SQL关闭状态！");
+                return;
+            }
+            boolean hasResp = false;
+            try {
+                hasResp = entry.requestResponse != null && entry.requestResponse.hasResponse();
+            } catch (Exception ignore) {
+                hasResp = false;
+            }
+            if (!hasResp) {
+                log("[xzh SQL] 该记录没有响应包，无法对比，已跳过");
+                return;
+            }
+            submit(entry.requestResponse, Scanner.RIGHT_CLICK, PluginState.MODE_DEEP, null, true);
+            log("[xzh SQL] 已把该记录发送到深度检测(完整流程)，扫到即停对本次不生效");
+        });
+        popup.add(deepFullItem);
+
         JMenuItem pickDeepItem = new JMenuItem("选择参数发送到深度检测...");
         pickDeepItem.addActionListener(e -> pickAndSubmitDeep(Collections.singletonList(entry.requestResponse)));
         popup.add(pickDeepItem);
@@ -868,7 +926,7 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         });
         popup.add(delItem);
 
-        theme(api.userInterface(), popup, deepItem, pickDeepItem, sqlmapItem, endItem, delItem);
+        theme(api.userInterface(), popup, deepItem, deepFullItem, pickDeepItem, sqlmapItem, endItem, delItem);
         return popup;
     }
 

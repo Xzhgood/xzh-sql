@@ -41,10 +41,13 @@ public final class DeepDetect {
     private DeepDetect() {
     }
 
-    /** 深度检测入口：发现的类型写入 types */
-    public static void run(ParamHandle h, Set<String> types) {
+    /**
+     * 深度检测入口：发现的类型写入 types
+     * @return true = 触发「扫到即停」（用户选择不继续完整流程），剩余模板没发
+     */
+    public static boolean run(ParamHandle h, Set<String> types, boolean fullFlow) {
         if (h.isCancelled()) {
-            return;
+            return false;
         }
 
         // 1. 基准探针：原值整体换成固定探针串（sqli.md 的"随机串探针做 diff 基准"）。
@@ -57,26 +60,28 @@ public final class DeepDetect {
             noteError(h, probe, types);
         }
 
-        // 2~5：全部发送
-        if (!h.isCancelled()) {
-            boolFamily(h, types, probe);
+        // 2~5：全部发送；扫到即停开启时，确证命中后停（完整流程入口不停）
+        boolean stopped = false;
+        if (!h.isCancelled() && !stopped) {
+            stopped = boolFamily(h, types, probe, fullFlow);
         }
-        if (!h.isCancelled()) {
-            errFamily(h, types);
+        if (!h.isCancelled() && !stopped) {
+            stopped = errFamily(h, types, fullFlow);
         }
-        if (!h.isCancelled()) {
-            timeFamily(h, types);
+        if (!h.isCancelled() && !stopped) {
+            stopped = timeFamily(h, types, fullFlow);
         }
-        if (!h.isCancelled()) {
+        if (!h.isCancelled() && !stopped) {
             wideProbes(h, types);
         }
+        return stopped;
     }
 
     // ------------------------------------------------------------------
     // 布尔盲注
     // ------------------------------------------------------------------
 
-    private static void boolFamily(ParamHandle h, Set<String> types, PokeResult baseline) {
+    private static boolean boolFamily(ParamHandle h, Set<String> types, PokeResult baseline, boolean fullFlow) {
         double thr = h.threshold();
 
         // 基准探针（sqli.md 的随机串，整体替换原值）与原始响应的相似度：单发探针的对照基准。
@@ -91,7 +96,7 @@ public final class DeepDetect {
 
         for (DeepTemplates.Probe p : DeepTemplates.BOOL_PAIRS) {
             if (h.isCancelled()) {
-                return;
+                return false;
             }
             PokeResult t = send(h, p, DeepTemplates.TRUE);
             PokeResult f = send(h, p, DeepTemplates.FALSE);
@@ -107,6 +112,10 @@ public final class DeepDetect {
                 // 差分结论标 ✔ ==> ? + 类型：动态内容/缓存也可能造成差分，属于待人工确认的线索
                 h.markHit(t, "✔ ==> ? " + p.type, percent(simT), p.type + " 真包");
                 h.markHit(f, "✔ ==> ? " + p.type, percent(simF), p.type + " 假包");
+                // 确证命中：扫到即停
+                if (!fullFlow && h.hitStop(p.type)) {
+                    return true;
+                }
             }
         }
 
@@ -117,7 +126,7 @@ public final class DeepDetect {
         // cast(md5) 型响应里带回 md5 标记即确证（xray 的报错向量），命中报错规则时照常提示 ✔ error
         for (DeepTemplates.Probe p : DeepTemplates.BOOL_SINGLES) {
             if (h.isCancelled()) {
-                return;
+                return false;
             }
             PokeResult t = send(h, p, p.variant);
             if (!usable(t)) {
@@ -127,6 +136,10 @@ public final class DeepDetect {
             if (!marker.isEmpty() && t.body.toLowerCase(Locale.ROOT).contains(marker)) {
                 types.add("error");
                 h.markHit(t, "✔ error", "", "error md5回显");
+                // md5 回显是确证命中：扫到即停
+                if (!fullFlow && h.hitStop(p.type)) {
+                    return true;
+                }
                 continue;
             }
             noteError(h, t, types);
@@ -138,16 +151,17 @@ public final class DeepDetect {
                 }
             }
         }
+        return false;
     }
 
     // ------------------------------------------------------------------
     // 报错回显
     // ------------------------------------------------------------------
 
-    private static void errFamily(ParamHandle h, Set<String> types) {
+    private static boolean errFamily(ParamHandle h, Set<String> types, boolean fullFlow) {
         for (DeepTemplates.Probe p : DeepTemplates.ERROR) {
             if (h.isCancelled()) {
-                return;
+                return false;
             }
             PokeResult pr = send(h, p, p.variant);
             if (!usable(pr)) {
@@ -157,22 +171,27 @@ public final class DeepDetect {
             if (!marker.isEmpty() && pr.body.toLowerCase(Locale.ROOT).contains(marker)) {
                 types.add(p.type);
                 h.markHit(pr, "✔ " + p.type, "", p.type);
+                // md5 回显确证命中：扫到即停
+                if (!fullFlow && h.hitStop(p.type)) {
+                    return true;
+                }
             } else {
                 // md5 没回显但响应命中了报错规则：同样提示出来（✔ error）
                 noteError(h, pr, types);
             }
         }
+        return false;
     }
 
     // ------------------------------------------------------------------
     // 时间盲注
     // ------------------------------------------------------------------
 
-    private static void timeFamily(ParamHandle h, Set<String> types) {
+    private static boolean timeFamily(ParamHandle h, Set<String> types, boolean fullFlow) {
         long threshold = DeepTemplates.timeThresholdMs();
         for (DeepTemplates.Probe p : DeepTemplates.TIME) {
             if (h.isCancelled()) {
-                return;
+                return false;
             }
             // 最多三轮"对照包+睡眠包"，两轮通过才算命中：单轮网络抖动或目标负载波动不再造成漏报；
             // 差值明显小于 1500ms（对照包都快）说明该语法根本没执行，立即放弃不浪费请求
@@ -216,11 +235,16 @@ public final class DeepDetect {
                 if (passSlow2 != null) {
                     h.markHit(passSlow2, "✔ " + p.type, "", p.type + " 复测 +" + passDiff2 + "ms");
                 }
+                // 时间盲注确证命中：扫到即停
+                if (!fullFlow && h.hitStop(p.type)) {
+                    return true;
+                }
             } else if (passSlow1 != null && passSlow2 == null) {
                 // 只有一轮通过、后面没复现：不算命中，标 ? 给人工看
                 h.markHit(passSlow1, "?", "", p.type + " 复测未复现");
             }
         }
+        return false;
     }
 
     // ------------------------------------------------------------------

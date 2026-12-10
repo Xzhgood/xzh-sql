@@ -1219,6 +1219,7 @@ public class SelfTest {
         s.sqlmapCommand = "cd /opt/sqlmap && python3 sqlmap.py -r %R --batch";
         s.rateLimitOn = true;
         s.rateDelayMs = 500;
+        s.stopOnHit = true;
         PluginConfig.save(s, fakePreferences(store));
 
         PluginState loaded = new PluginState();
@@ -1227,9 +1228,9 @@ public class SelfTest {
                 loaded.threshold == 0.85 && loaded.detectMode == PluginState.MODE_DEEP && loaded.whiteOn
                         && loaded.whiteDomains.equals("a.com,b.com") && loaded.blackParams.equals("token,csrf")
                         && loaded.sqlmapCommand.equals("cd /opt/sqlmap && python3 sqlmap.py -r %R --batch")
-                        && loaded.rateLimitOn && loaded.rateDelayMs == 500);
+                        && loaded.rateLimitOn && loaded.rateDelayMs == 500 && loaded.stopOnHit);
         check("会话开关不写入配置（每次启动都是默认值）", loaded.pluginOn && !loaded.listenProxy && !loaded.listenRepeater
-                && store.size() == 8);
+                && store.size() == 9);
 
         PluginState fresh = new PluginState();
         String defaultCmd = fresh.sqlmapCommand;

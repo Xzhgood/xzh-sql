@@ -60,15 +60,24 @@ public class Scanner {
      * @param onlyParams   只测这些参数位（ParamSlot.uid()）；null 表示全部可测参数
      */
     public void scan(HttpRequestResponse base, String source, int modeOverride, Set<String> onlyParams) {
+        scan(base, source, modeOverride, onlyParams, false);
+    }
+
+    /**
+     * @param fullFlow true = 深度检测完整流程（「扫到即停」对本次不生效，命中也发完剩余模板）
+     */
+    public void scan(HttpRequestResponse base, String source, int modeOverride, Set<String> onlyParams,
+                     boolean fullFlow) {
         try {
-            doScan(base, source, modeOverride, onlyParams);
+            doScan(base, source, modeOverride, onlyParams, fullFlow);
         } catch (Exception e) {
             log("[xzh SQL] 扫描异常: " + e);
             api.logging().logToError("[xzh SQL] 扫描异常", e);
         }
     }
 
-    private void doScan(HttpRequestResponse base, String source, int modeOverride, Set<String> onlyParams) {
+    private void doScan(HttpRequestResponse base, String source, int modeOverride, Set<String> onlyParams,
+                        boolean fullFlow) {
         final int mode = (modeOverride >= PluginState.MODE_LIGHT && modeOverride <= PluginState.MODE_DEEP)
                 ? modeOverride : state.detectMode;
         final String modeName = PluginState.modeName(mode);
@@ -178,6 +187,7 @@ public class Scanner {
         double thr = state.threshold;
         Set<String> types = new LinkedHashSet<String>();
         boolean cancelledMidway = false;
+        boolean stoppedOnHit = false;
 
         // 原始响应本身就带报错信息（如上一轮注入残留）
         String origErr = ErrDetector.match(origBody);
@@ -248,9 +258,12 @@ public class Scanner {
                 DeepScan.run(h, types, q1 != null ? q1.body : null, q2 != null ? q2.body : null);
             }
 
-            // ---------- 深度：只发深度模板全集 ----------
+            // ---------- 深度：只发深度模板全集（扫到即停开启时命中即停，除非指定完整流程） ----------
             if (mode == PluginState.MODE_DEEP) {
-                DeepDetect.run(h, types);
+                stoppedOnHit = DeepDetect.run(h, types, fullFlow);
+                if (stoppedOnHit) {
+                    break; // 扫到即停：这条请求的剩余参数也不再测
+                }
             }
         }
 
@@ -258,6 +271,9 @@ public class Scanner {
         String finalState;
         if (cancelledMidway) {
             finalState = modeName + " 手动停止";
+        } else if (stoppedOnHit) {
+            types.remove("");
+            finalState = modeName + " 即停!" + (types.isEmpty() ? "" : " " + join(types, "-"));
         } else {
             types.remove("");
             finalState = modeName + " end!" + (types.isEmpty() ? "" : " " + join(types, "-"));
@@ -335,6 +351,39 @@ public class Scanner {
         /** 原参数值（已解码） */
         public String value() {
             return param.value;
+        }
+
+        /** 这次扫描的来源（Proxy / Repeater / 右键），深度扫到即停的询问实现用它决定是否弹窗 */
+        public String source() {
+            return source;
+        }
+
+        /**
+         * 深度检测扫到即停：命中后是否就此停下。
+         * 完整流程入口（fullFlow）不走这里；第一次命中时问一次用户并把决定记在该请求上，
+         * 同一请求后续命中不再重复问。返回 true = 停，不再发剩余模板。
+         */
+        public boolean hitStop(String hitType) {
+            if (!state.stopOnHit) {
+                return false;
+            }
+            if (state.fullFlowDecisionMade(md5)) {
+                return !state.isContinueFull(md5);
+            }
+            boolean continueFull;
+            PluginState.HitStopHandler handler = state.hitStopHandler;
+            if (handler != null) {
+                continueFull = handler.askContinueFull(hitType, source);
+            } else {
+                continueFull = false; // 没有交互实现（如自测环境）：直接停
+            }
+            state.setFullFlowDecision(md5, continueFull);
+            if (continueFull) {
+                log("[xzh SQL] 深度检测扫到 " + hitType + "，按用户选择继续完整流程");
+            } else {
+                log("[xzh SQL] 深度检测扫到即停：" + hitType + "；右键该记录可选「发送到深度检测(完整流程)」");
+            }
+            return !continueFull;
         }
 
         public boolean isCancelled() {

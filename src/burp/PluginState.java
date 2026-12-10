@@ -53,6 +53,36 @@ public class PluginState {
     /** 两条 payload 之间的最小间隔（毫秒），如 0.5 秒 = 500、1 秒 = 1000 */
     public volatile long rateDelayMs = 1000;
 
+    // ---- 深度检测扫到即停 ----
+    /** 深度检测扫到即停：命中（布尔差分 / 报错回显 md5 / 时间盲注确证）后不再发剩余模板 */
+    public volatile boolean stopOnHit = false;
+
+    /**
+     * 停下后询问用户是否继续完整流程；返回 true = 继续发完剩余模板。
+     * 实现方决定交互方式（界面弹窗等）；为 null 时视为用户选择"停下"。
+     */
+    public interface HitStopHandler {
+        boolean askContinueFull(String hitType, String source);
+    }
+
+    public volatile HitStopHandler hitStopHandler;
+
+    /** 每个请求（md5）只问一次、记一次决定：true = 用户要完整流程，false = 就此停下 */
+    private final java.util.Map<String, Boolean> fullFlowDecisions = new java.util.HashMap<String, Boolean>();
+
+    public synchronized void setFullFlowDecision(String md5, boolean continueFull) {
+        fullFlowDecisions.put(md5, continueFull);
+    }
+
+    public synchronized boolean fullFlowDecisionMade(String md5) {
+        return fullFlowDecisions.containsKey(md5);
+    }
+
+    public synchronized boolean isContinueFull(String md5) {
+        Boolean d = fullFlowDecisions.get(md5);
+        return d != null && d;
+    }
+
     // ---- 去重：md5 -> 已扫描。LinkedHashSet 保序，超限淘汰最早记录 ----
     private static final int MAX_DEDUP = 10000;
     private final Set<String> dedupSet = new LinkedHashSet<String>();
@@ -93,6 +123,7 @@ public class PluginState {
     public synchronized void clearAll() {
         dedupSet.clear();
         cancelSet.clear();
+        fullFlowDecisions.clear();
         idCounter.set(0);
     }
 

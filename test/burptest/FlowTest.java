@@ -98,6 +98,8 @@ public class FlowTest {
         clearListRescan();
         inTableForwardDeep();
         editorRightClickPair();
+        deepStopOnHit();
+        deepStopOnHitUi();
         manualParamSelection();
         rightClickOverride();
         entryPoint();
@@ -690,11 +692,12 @@ public class FlowTest {
             java.awt.Component c = popup.getComponent(i);
             texts[i] = c instanceof JMenuItem ? ((JMenuItem) c).getText() : "-";
         }
-        boolean menuOk = count == 6 && "发送到深度检测".equals(texts[0])
-                && "选择参数发送到深度检测...".equals(texts[1]) && "发送到 sqlmap".equals(texts[2])
-                && "-".equals(texts[3]) && "end this data(停止该请求)".equals(texts[4])
-                && "删除该记录".equals(texts[5]);
-        check("表内右键: 菜单是 深度检测 / 选择参数深度检测 / 发送到 sqlmap / 分隔线 / 停止该请求 / 删除该记录（实际 "
+        boolean menuOk = count == 7 && "发送到深度检测".equals(texts[0])
+                && "发送到深度检测(完整流程)".equals(texts[1])
+                && "选择参数发送到深度检测...".equals(texts[2]) && "发送到 sqlmap".equals(texts[3])
+                && "-".equals(texts[4]) && "end this data(停止该请求)".equals(texts[5])
+                && "删除该记录".equals(texts[6]);
+        check("表内右键: 菜单是 深度检测 / 完整流程 / 选择参数深度检测 / 发送到 sqlmap / 分隔线 / 停止该请求 / 删除该记录（实际 "
                 + String.join(" | ", texts) + "）", menuOk);
 
         // 点「发送到深度检测」：右键来源强制重扫，深度模板发出（不受去重限制）
@@ -711,6 +714,107 @@ public class FlowTest {
         } else {
             check("表内右键: （菜单结构不对，跳过点击测试）", false);
         }
+        api.unloadHandlers.get(0).extensionUnloaded();
+    }
+
+    /** 深度扫到即停：命中布尔差分后停止（不再发剩余模板）；用户选"继续"则发完整模板；开关关闭不受影响 */
+    private static void deepStopOnHit() {
+        // 即停：基准探针 + 真假对 3 个请求后停下（第一个布尔差分命中）
+        Env env = new Env("GET /item?id=1 HTTP/1.1\r\nHost: t\r\n\r\n");
+        env.db = "mysql";
+        env.configure = st -> st.stopOnHit = true; // 没有交互实现：直接停
+        env.run(PluginState.MODE_DEEP);
+        check("深度/扫到即停: 命中即停不再发剩余模板（发 " + env.sentRaw.size() + " 个请求，状态 "
+                        + env.finalState() + "）",
+                env.finalState().contains("即停!") && env.finalState().contains("bool_num")
+                        && env.sentRaw.size() == 3 && env.marks("✔ ==> ?") == 2);
+
+        // 用户在询问里选"继续完整流程"：把剩余模板全部发完
+        Env env2 = new Env("GET /item?id=1 HTTP/1.1\r\nHost: t\r\n\r\n");
+        env2.db = "mysql";
+        env2.configure = st -> {
+            st.stopOnHit = true;
+            st.hitStopHandler = (hitType, source) -> true; // 模拟用户选"继续"
+        };
+        env2.run(PluginState.MODE_DEEP);
+        check("深度/扫到即停: 用户选继续则发完完整模板（发 " + env2.sentRaw.size() + " 个请求，状态 "
+                        + env2.finalState() + "）",
+                env2.finalState().startsWith("深度 end!") && env2.sentRaw.size() == 52 && env2.noError());
+
+        // 同一请求只问一次：决定记住后，后续命中不再触发
+        Env env3 = new Env("GET /item?id=1&name=x HTTP/1.1\r\nHost: t\r\n\r\n");
+        env3.db = "mysql";
+        final AtomicInteger asks = new AtomicInteger(0);
+        env3.configure = st -> {
+            st.stopOnHit = true;
+            st.hitStopHandler = (hitType, source) -> {
+                asks.incrementAndGet();
+                return false; // 第一次就选停
+            };
+        };
+        env3.run(PluginState.MODE_DEEP);
+        check("深度/扫到即停: 同一请求只问一次（问了 " + asks.get() + " 次，" + env3.values("id").size()
+                        + "+" + env3.values("name").size() + " 个请求）",
+                asks.get() == 1 && env3.values("id").size() < 52 && env3.values("name").size() == 0);
+
+        // 开关关闭：完整跑完不受影响
+        Env env4 = new Env("GET /item?id=1 HTTP/1.1\r\nHost: t\r\n\r\n");
+        env4.db = "mysql";
+        env4.run(PluginState.MODE_DEEP);
+        check("深度/扫到即停: 开关关闭时完整跑完（52 个请求）",
+                env4.sentRaw.size() == 52 && env4.finalState().startsWith("深度 end!") && env4.noError());
+    }
+
+    /** 扫到即停的界面链路：复选框持久化；普通深度入口即停；「完整流程」入口忽略即停发完 */
+    private static void deepStopOnHitUi() throws Exception {
+        FakeMontoya.FakeApi api = new FakeMontoya.FakeApi();
+        Env env = new Env(api, "GET /stopui?id=8 HTTP/1.1\r\nHost: t\r\n\r\n");
+        env.db = "mysql";
+        BurpExtender ext = new BurpExtender();
+        ext.initialize(api.montoya);
+        Component tab = api.tab.component;
+        clickOnEdt(button(tab, "监控Proxy"));
+        javax.swing.JCheckBox stopChk = null;
+        for (javax.swing.JCheckBox c : components(tab, javax.swing.JCheckBox.class)) {
+            if ("深度扫到即停".equals(c.getText())) {
+                stopChk = c;
+            }
+        }
+        check("扫到即停/界面: 侧栏有「深度扫到即停」复选框", stopChk != null);
+        if (stopChk == null) {
+            api.unloadHandlers.get(0).extensionUnloaded();
+            return;
+        }
+        clickOnEdt(stopChk);
+        check("扫到即停/界面: 开关状态写入偏好存储",
+                "true".equals(api.prefs.get("Boolean:xzhSql.stopOnHit")));
+
+        api.handlers.get(0).handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env.origRequest, env.origResp, env.service, ToolType.PROXY));
+        final SourceTableModel source = sourceModel(tab);
+        boolean lightDone = waitFor(() -> source.get(0) != null && !source.get(0).state.endsWith("run……"), 8000);
+        check("扫到即停/界面: 左表已有轻度记录（" + (source.get(0) == null ? "无记录" : source.get(0).state) + "）",
+                lightDone && env.values("id").size() == 4);
+
+        // 右键 → 普通「发送到深度检测」：err_mysql md5 回显确证后即停（无头环境按"停下"处理，不弹窗）
+        javax.swing.JPopupMenu popup = ext.sourceRowPopup(source.get(0));
+        int before = env.sentRaw.size();
+        ((JMenuItem) popup.getComponent(0)).doClick();
+        boolean stopDone = waitFor(() -> source.get(1) != null && !source.get(1).state.endsWith("run……"), 20000);
+        check("扫到即停/界面: 普通深度入口命中即停（" + (source.get(1) == null ? "无记录" : source.get(1).state)
+                        + "，深度发 " + (env.sentRaw.size() - before) + " 个请求）",
+                stopDone && source.get(1).state.contains("即停!") && source.get(1).state.contains("err_mysql")
+                        && env.sentRaw.size() - before == 12 && api.out.toString().contains("扫到即停"));
+
+        // 右键 → 「发送到深度检测(完整流程)」：忽略即停，发完 52 个
+        int before2 = env.sentRaw.size();
+        javax.swing.JPopupMenu popup2 = ext.sourceRowPopup(source.get(1));
+        ((JMenuItem) popup2.getComponent(1)).doClick();
+        boolean fullDone = waitFor(() -> source.get(2) != null && !source.get(2).state.endsWith("run……"), 30000);
+        check("扫到即停/界面: 完整流程入口忽略即停发完（" + (source.get(2) == null ? "无记录" : source.get(2).state)
+                        + "，发 " + (env.sentRaw.size() - before2) + " 个请求）",
+                fullDone && source.get(2).state.startsWith("深度 end!")
+                        && env.sentRaw.size() - before2 == 52);
         api.unloadHandlers.get(0).extensionUnloaded();
     }
 
