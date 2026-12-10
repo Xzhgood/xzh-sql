@@ -99,8 +99,9 @@ public final class DeepDetect {
             }
         }
 
-        // 单发探针：没有配对的假包。宽松取整的后端（如 parseInt("1/**/and(select+1)>0")=1）
-        // 也会"不破坏页面"，所以单独一包不能定性，只给人工参考
+        // 单发探针：没有配对的假包，单独一包无法定性（宽松取整的后端"不破坏页面"，正常页面也不破坏——
+        // 两种情况无法区分）。对照式判定：只有真假差分出问题才在变化列提示，单发探针不再标 ?；
+        // 命中报错规则时仍然提示（noteError 的 ✔ error 是明确发现，不属于差分）
         for (DeepTemplates.Probe p : DeepTemplates.BOOL_SINGLES) {
             if (h.isCancelled()) {
                 return;
@@ -109,11 +110,7 @@ public final class DeepDetect {
             if (!usable(t)) {
                 continue;
             }
-            double sim = similarity(h.origBody, neutralize(t.body, t.token, ""), h.htmlFlag);
             noteError(h, t, types);
-            if (sim >= thr) {
-                h.markHit(t, "?", percent(sim));
-            }
         }
     }
 

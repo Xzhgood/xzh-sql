@@ -872,7 +872,7 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         return popup;
     }
 
-    /** 只留有响应包的请求（没有响应就没有对比基准） */
+    /** 只留有响应包的请求（没有响应就没有对比基准）；编辑器里只有请求一半的，按请求字节配对补齐 */
     private List<HttpRequestResponse> withResponse(List<HttpRequestResponse> messages) {
         List<HttpRequestResponse> usable = new ArrayList<HttpRequestResponse>();
         for (HttpRequestResponse m : messages) {
@@ -884,11 +884,52 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
             }
             if (ok) {
                 usable.add(m);
+                continue;
+            }
+            // 消息编辑器（尤其插件自己的下方 Request/Response 编辑器）右键发来的消息可能只有请求：
+            // 编辑器只展示了一半。按请求字节找到表里带响应包的同一记录补齐，
+            // 否则"在插件里右键转发深度检测"会被这里的响应校验静默跳过，表象就是发不出去
+            HttpRequestResponse paired = pairedResponse(m);
+            if (paired != null) {
+                usable.add(paired);
             } else {
                 log("[xzh SQL] 该请求没有响应包，无法对比，已跳过");
             }
         }
         return usable;
+    }
+
+    /** 按请求字节匹配带响应包的记录：优先当前在下方编辑器里显示的那条，找不到再扫左表 */
+    private HttpRequestResponse pairedResponse(HttpRequestResponse m) {
+        byte[] reqBytes;
+        try {
+            if (m == null || m.request() == null) {
+                return null;
+            }
+            reqBytes = m.request().toByteArray().getBytes();
+        } catch (Exception e) {
+            return null;
+        }
+        HttpRequestResponse candidate = currentEntry != null ? currentEntry.requestResponse : null;
+        if (hasPairedResponse(candidate, reqBytes)) {
+            return candidate;
+        }
+        for (int i = 0; i < sourceModel.getRowCount(); i++) {
+            LogEntry e = sourceModel.get(i);
+            if (e != null && hasPairedResponse(e.requestResponse, reqBytes)) {
+                return e.requestResponse;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasPairedResponse(HttpRequestResponse rr, byte[] reqBytes) {
+        try {
+            return rr != null && rr.request() != null && rr.hasResponse() && rr.response() != null
+                    && java.util.Arrays.equals(rr.request().toByteArray().getBytes(), reqBytes);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private JMenuItem sendItem(String text, final int mode, final List<HttpRequestResponse> messages) {
@@ -1010,8 +1051,12 @@ public class BurpExtender implements BurpExtension, HttpHandler, ContextMenuItem
         }
     }
 
+    /** 当前在下方编辑器里显示的记录：编辑器右键转发时用它补齐响应包 */
+    private volatile LogEntry currentEntry;
+
     /** 在下方的请求/响应编辑器里显示某一行 */
     private void displayEntry(LogEntry entry) {
+        this.currentEntry = entry;
         try {
             HttpRequestResponse rr = entry.requestResponse;
             if (rr == null) {

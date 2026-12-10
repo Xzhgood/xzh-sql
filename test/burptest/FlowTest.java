@@ -97,6 +97,7 @@ public class FlowTest {
         stopAllTest();
         clearListRescan();
         inTableForwardDeep();
+        editorRightClickPair();
         manualParamSelection();
         rightClickOverride();
         entryPoint();
@@ -464,7 +465,8 @@ public class FlowTest {
         check("深度/可注入: 真包假包都标 ✔，命中类型记录在行内（" + env.rules("bool_num") + "/"
                         + env.rules("err_mysql") + "/" + env.rules("time_mysql") + "）",
                 env.rules("bool_num") == 2 && env.rules("err_mysql") >= 1 && env.rules("time_mysql") == 2);
-        check("深度/可注入: 单发探针只标 ?（不计入命中）", env.marksExact("?") == 2);
+        check("深度/可注入: 单发探针不再标 ?（对照式：只有真假差分出问题才在变化列提示）",
+                env.marksExact("?") == 0);
         check("深度/可注入: 布尔真假对差分标 ✔ ==> ? + 类型（差分结论待人工确认）",
                 env.marks("✔ ==> ?") == 2);
         boolean deepAllSim = !env.attackModel.rows().isEmpty();
@@ -707,6 +709,78 @@ public class FlowTest {
                             && env.noError());
         } else {
             check("表内右键: （菜单结构不对，跳过点击测试）", false);
+        }
+        api.unloadHandlers.get(0).extensionUnloaded();
+    }
+
+    /**
+     * 在插件下方 Request/Response 编辑器里右键转发（回归：编辑器消息只带请求一半，响应校验静默跳过，
+     * 表象是"查看数据包右键发送到深度检测发不出去"）。按请求字节配对表里的响应包后必须能正常发深度。
+     */
+    private static void editorRightClickPair() throws Exception {
+        FakeMontoya.FakeApi api = new FakeMontoya.FakeApi();
+        Env env = new Env(api, "GET /edmenu?id=6 HTTP/1.1\r\nHost: t\r\n\r\n");
+        BurpExtender ext = new BurpExtender();
+        ext.initialize(api.montoya);
+        Component tab = api.tab.component;
+        clickOnEdt(button(tab, "监控Proxy"));
+        api.handlers.get(0).handleHttpResponseReceived(FakeMontoya.responseReceived(
+                env.origRequest, env.origResp, env.service, ToolType.PROXY));
+        final SourceTableModel source = sourceModel(tab);
+        boolean done = waitFor(() -> source.get(0) != null && !source.get(0).state.endsWith("run……"), 8000);
+        check("编辑器右键/配对: 左表已有轻度记录（" + (source.get(0) == null ? "无记录" : source.get(0).state) + "）",
+                done && env.values("id").size() == 4);
+
+        // 模拟在插件自己的编辑器里查看这条记录（changeSelection 会触发显示并记住当前条目）
+        javax.swing.JTable leftTable = null;
+        for (javax.swing.JTable t : components(tab, javax.swing.JTable.class)) {
+            if (t.getModel() instanceof SourceTableModel) {
+                leftTable = t;
+            }
+        }
+        final javax.swing.JTable tableRef = leftTable;
+        check("编辑器右键/配对: 左表表格已找到", tableRef != null);
+        onEdt(() -> tableRef.changeSelection(0, 0, false, false));
+
+        // 编辑器消息只带请求一半（hasResponse=false），与表里记录同一请求
+        burp.api.montoya.http.message.requests.HttpRequest reqOnly =
+                FakeMontoya.responseReceived(env.origRequest, env.origResp, env.service, ToolType.PROXY).initiatingRequest();
+        HttpRequestResponse halfMessage = FakeMontoya.reqResp(reqOnly, null);
+        ContextMenuItemsProvider provider = api.menuProviders.get(0);
+        int extractBefore = env.countContaining("extractvalue");
+
+        List<Component> items = provider.provideMenuItems(FakeMontoya.contextMenu(
+                new ToolType[]{ToolType.REPEATER}, Collections.<HttpRequestResponse>emptyList(), halfMessage));
+        check("编辑器右键/配对: 编辑器里右键能出菜单（" + (items == null ? "无" : items.size() + " 项）"),
+                items != null && items.size() == 2 && items.get(0) instanceof JMenu);
+        if (items != null && items.get(0) instanceof JMenu) {
+            JMenu sub = (JMenu) items.get(0);
+            // 点「深度检测(请求量大)」：配对补齐后按深度重扫，不受去重限制
+            clickOnEdt((JMenuItem) sub.getMenuComponent(2));
+            boolean deepDone = waitFor(() -> source.get(1) != null && !source.get(1).state.endsWith("run……"), 20000);
+            check("编辑器右键/配对: 只有请求一半也能转发深度（"
+                            + (source.get(1) == null ? "无记录" : source.get(1).source + " " + source.get(1).state) + "）",
+                    deepDone && "右键".equals(source.get(1).source)
+                            && source.get(1).state.startsWith("深度 end!")
+                            && env.countContaining("extractvalue") == extractBefore + 2);
+
+            // 请求字节对不上的（别的请求）：如实跳过，不发包、不进表
+            int rowsBefore = source.getRowCount();
+            byte[] other = "GET /edmenu?id=77 HTTP/1.1\r\nHost: t\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+            burp.api.montoya.http.message.requests.HttpRequest otherReq =
+                    FakeMontoya.responseReceived(other, env.origResp, env.service, ToolType.PROXY).initiatingRequest();
+            List<Component> items2 = provider.provideMenuItems(FakeMontoya.contextMenu(
+                    new ToolType[]{ToolType.REPEATER}, Collections.<HttpRequestResponse>emptyList(),
+                    FakeMontoya.reqResp(otherReq, null)));
+            if (items2 != null && items2.get(0) instanceof JMenu) {
+                clickOnEdt((JMenuItem) ((JMenu) items2.get(0)).getMenuComponent(2));
+                Thread.sleep(500);
+                check("编辑器右键/配对: 配对不上的请求如实跳过（行数 " + source.getRowCount() + "，有提示 "
+                                + api.out.toString().contains("没有响应包") + "）",
+                        source.getRowCount() == rowsBefore && api.out.toString().contains("没有响应包"));
+            } else {
+                check("编辑器右键/配对: （第二次菜单结构不对）", items2 != null && items2.size() == 2);
+            }
         }
         api.unloadHandlers.get(0).extensionUnloaded();
     }
